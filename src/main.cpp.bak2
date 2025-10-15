@@ -1,0 +1,210 @@
+#include <Arduino.h>
+#include <WiFiManager.h>
+#include <PubSubClient.h>
+#include <SPIFFS.h>
+
+#define TRIGGER_PIN 13
+int timeout = 120;
+
+WiFiClient espClient;
+PubSubClient mqtt(espClient);
+WiFiManager wm;
+
+// Network settings
+String static_ip;
+String static_gw;
+String static_sn;
+String static_dns;
+
+// MQTT settings
+String mqtt_server;
+String mqtt_port;
+String mqtt_user;
+String mqtt_pass;
+String mqtt_topic;
+
+// Parameters
+WiFiManagerParameter custom_ip("ip", "Static IP", "192.168.1.200", 15);
+WiFiManagerParameter custom_gateway("gateway", "Gateway", "192.168.1.1", 15);
+WiFiManagerParameter custom_subnet("subnet", "Subnet", "255.255.255.0", 15);
+WiFiManagerParameter custom_dns("dns", "DNS", "8.8.8.8", 15);
+WiFiManagerParameter custom_mqtt_server("server", "MQTT Server", "broker.hivemq.com", 40);
+WiFiManagerParameter custom_mqtt_port("port", "MQTT Port", "1883", 6);
+WiFiManagerParameter custom_mqtt_user("user", "MQTT User", "", 32);
+WiFiManagerParameter custom_mqtt_pass("pass", "MQTT Password", "", 32);
+WiFiManagerParameter custom_mqtt_topic("topic", "MQTT Topic", "esp32/relay", 64);
+
+// Save to SPIFFS
+void saveConfigToSPIFFS() {
+    File file = SPIFFS.open("/config.txt", "w");
+    if (!file) {
+        Serial.println("Failed to open config file for writing");
+        return;
+    }
+
+    // Write all parameters
+    file.println(static_ip);
+    file.println(static_gw);
+    file.println(static_sn);
+    file.println(static_dns);
+    file.println(mqtt_server);
+    file.println(mqtt_port);
+    file.println(mqtt_user);
+    file.println(mqtt_pass);
+    file.println(mqtt_topic);
+    
+    file.close();
+    Serial.println("Config saved to SPIFFS");
+}
+
+// Load from SPIFFS
+void loadConfigFromSPIFFS() {
+    File file = SPIFFS.open("/config.txt", "r");
+    if (!file) {
+        Serial.println("No config file");
+        return;
+    }
+
+    // Read each line
+    static_ip = file.readStringUntil('\n'); static_ip.trim();
+    static_gw = file.readStringUntil('\n'); static_gw.trim();
+    static_sn = file.readStringUntil('\n'); static_sn.trim();
+    static_dns = file.readStringUntil('\n'); static_dns.trim();
+    mqtt_server = file.readStringUntil('\n'); mqtt_server.trim();
+    mqtt_port = file.readStringUntil('\n'); mqtt_port.trim();
+    mqtt_user = file.readStringUntil('\n'); mqtt_user.trim();
+    mqtt_pass = file.readStringUntil('\n'); mqtt_pass.trim();
+    mqtt_topic = file.readStringUntil('\n'); mqtt_topic.trim();
+    
+    file.close();
+    Serial.println("Config loaded from SPIFFS");
+
+    // Update parameters with loaded values if they exist
+    if(static_ip.length() > 0) custom_ip.setValue(static_ip.c_str(), static_ip.length());
+    if(static_gw.length() > 0) custom_gateway.setValue(static_gw.c_str(), static_gw.length());
+    if(static_sn.length() > 0) custom_subnet.setValue(static_sn.c_str(), static_sn.length());
+    if(static_dns.length() > 0) custom_dns.setValue(static_dns.c_str(), static_dns.length());
+    if(mqtt_server.length() > 0) custom_mqtt_server.setValue(mqtt_server.c_str(), mqtt_server.length());
+    if(mqtt_port.length() > 0) custom_mqtt_port.setValue(mqtt_port.c_str(), mqtt_port.length());
+    if(mqtt_user.length() > 0) custom_mqtt_user.setValue(mqtt_user.c_str(), mqtt_user.length());
+    if(mqtt_pass.length() > 0) custom_mqtt_pass.setValue(mqtt_pass.c_str(), mqtt_pass.length());
+    if(mqtt_topic.length() > 0) custom_mqtt_topic.setValue(mqtt_topic.c_str(), mqtt_topic.length());
+}
+
+// Save parameters callback
+void saveParamsCallback() {
+    Serial.println("Save params callback");
+    
+    // Save Network settings
+    static_ip = custom_ip.getValue();
+    static_gw = custom_gateway.getValue();
+    static_sn = custom_subnet.getValue();
+    static_dns = custom_dns.getValue();
+    
+    // Save MQTT settings
+    mqtt_server = custom_mqtt_server.getValue();
+    mqtt_port = custom_mqtt_port.getValue();
+    mqtt_user = custom_mqtt_user.getValue();
+    mqtt_pass = custom_mqtt_pass.getValue();
+    mqtt_topic = custom_mqtt_topic.getValue();
+
+    // Save to SPIFFS
+    saveConfigToSPIFFS();
+
+    Serial.println("\nNetwork Parameters:");
+    Serial.println("IP: " + static_ip);
+    Serial.println("Gateway: " + static_gw);
+    Serial.println("Subnet: " + static_sn);
+    Serial.println("DNS: " + static_dns);
+
+    Serial.println("\nMQTT Parameters:");
+    Serial.println("Server: " + mqtt_server);
+    Serial.println("Port: " + mqtt_port);
+    Serial.println("User: " + mqtt_user);
+    Serial.println("Topic: " + mqtt_topic);
+}
+
+void setup() {
+    Serial.begin(115200);
+    Serial.println("\nStarting");
+    
+    // Initialize SPIFFS
+    if(!SPIFFS.begin(true)) {
+        Serial.println("Failed to mount SPIFFS");
+        return;
+    }
+
+    pinMode(TRIGGER_PIN, INPUT_PULLUP);
+
+    // Load saved settings
+    loadConfigFromSPIFFS();
+
+    // Add parameters
+    wm.addParameter(&custom_ip);
+    wm.addParameter(&custom_gateway);
+    wm.addParameter(&custom_subnet);
+    wm.addParameter(&custom_dns);
+    wm.addParameter(&custom_mqtt_server);
+    wm.addParameter(&custom_mqtt_port);
+    wm.addParameter(&custom_mqtt_user);
+    wm.addParameter(&custom_mqtt_pass);
+    wm.addParameter(&custom_mqtt_topic);
+
+    // Set callbacks
+    wm.setSaveParamsCallback(saveParamsCallback);
+
+    // Set config portal timeout
+    wm.setConfigPortalTimeout(timeout);
+
+    // Create unique name from MAC
+    String mac = WiFi.macAddress();
+    String lastDigits = mac.substring(mac.length() - 5);
+    lastDigits.replace(":", "");
+    String apName = "SmartRelay" + lastDigits;
+
+    delay(1000); // Wait after boot
+
+    // Try to configure Static IP if parameters are set
+    if (static_ip.length() > 0) {
+        IPAddress _ip, _gw, _sn, _dns;
+        _ip.fromString(static_ip);
+        _gw.fromString(static_gw);
+        _sn.fromString(static_sn);
+        _dns.fromString(static_dns);
+        wm.setSTAStaticIPConfig(_ip, _gw, _sn, _dns);
+    }
+
+    if (digitalRead(TRIGGER_PIN) == LOW) {
+        Serial.println("Starting config portal");
+        if (!wm.startConfigPortal(apName.c_str())) {
+            Serial.println("Failed to connect or hit timeout");
+            delay(3000);
+            ESP.restart();
+        }
+    } else {
+        if (!wm.autoConnect(apName.c_str())) {
+            Serial.println("Failed to connect or hit timeout");
+            delay(3000);
+            ESP.restart();
+        }
+    }
+
+    // If we get here, we're connected to WiFi
+    Serial.println("WiFi Connected");
+    Serial.print("IP Address: ");
+    Serial.println(WiFi.localIP());
+}
+
+void loop() {
+    // Debug print current values every 5 seconds
+    Serial.println("\nCurrent Configuration:");
+    Serial.println("Static IP: " + static_ip);
+    Serial.println("Gateway: " + static_gw);
+    Serial.println("Subnet: " + static_sn);
+    Serial.println("DNS: " + static_dns);
+    Serial.println("MQTT Server: " + mqtt_server);
+    Serial.println("MQTT Port: " + mqtt_port);
+    Serial.println("MQTT User: " + mqtt_user);
+    Serial.println("MQTT Topic: " + mqtt_topic);
+    delay(5000);
+}

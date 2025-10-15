@@ -1,0 +1,209 @@
+#include <Arduino.h>
+#include <Wire.h>
+#include <WiFiManager.h>
+#include <PubSubClient.h>
+#include "rn8209c_u.h"
+
+int timeout = 120;
+
+#define TRIGGER_PIN 0
+
+const int led1 = 13;
+
+const int relay1 = 26;
+const int relay2 = 27;
+
+const int io1 = 25;
+const int io2 = 33;
+const int io3 = 19;
+const int io4 = 5;
+
+const int sda = 21;
+const int scl = 22;
+
+const int rs485_rx = 16;
+const int rs485_tx = 17;
+const int rs485_rede = 18;
+
+const int rn8209C_rx = 4;
+const int rn8209C_tx = 32;
+
+WiFiClient client;
+PubSubClient mqtt(client);
+WiFiManager wm;
+
+struct rn8209 rn8209_value1;
+
+void setup() {
+
+
+  pinMode(rn8209C_rx, OUTPUT);
+  delay(30);
+  digitalWrite(rn8209C_rx, HIGH);
+  delay(30);
+
+  Serial.begin(115200);
+  Serial1.begin(4800, SERIAL_8E1, rn8209C_rx, rn8209C_tx);   // power meter ic
+  Serial2.begin(9600, SERIAL_8N1, rs485_rx, rs485_tx);       //  RS485
+  Wire.begin(sda, scl, 100000);
+
+  s_rn8209c_pin_restart(&Serial1);
+
+  pinMode(rs485_rede, OUTPUT);
+
+  pinMode(io1, OUTPUT);
+  pinMode(io2, OUTPUT);
+  pinMode(io3, OUTPUT);
+  pinMode(io4, OUTPUT);
+
+  pinMode(relay1, OUTPUT);
+  pinMode(relay2, OUTPUT);
+
+  pinMode(led1, OUTPUT);
+
+  Serial.printf("\nesp32 relay mini start\n\n");
+
+  byte error, address;
+  int nDevices;
+
+  nDevices = 0;
+  for (address = 1; address < 127; address++)
+  {
+    // The i2c_scanner uses the return value of
+    // the Write.endTransmisstion to see if
+    // a device did acknowledge to the address.
+    Wire.beginTransmission(address);
+    error = Wire.endTransmission();
+
+    if (error == 0)
+    {
+      Serial.print("I2C device found at address 0x");
+      if (address < 16)
+        Serial.print("0");
+      Serial.print(address, HEX);
+      Serial.println("  !");
+
+      nDevices++;
+    }
+    else if (error == 4)
+    {
+      Serial.print("Unknown error at address 0x");
+      if (address < 16)
+        Serial.print("0");
+      Serial.println(address, HEX);
+    }
+  }
+  if (nDevices == 0)
+    Serial.println("No I2C devices found\n");
+  else
+    Serial.println("done\n");
+
+
+
+  for (int i = 0; i < 3; i++)
+  {
+
+    digitalWrite(io1, HIGH);
+    digitalWrite(io2, HIGH);
+    digitalWrite(io3, HIGH);
+    digitalWrite(io4, HIGH);
+
+    digitalWrite(relay1, HIGH);
+    digitalWrite(relay2, HIGH);
+
+    digitalWrite(led1, HIGH);
+
+    delay(1000);
+
+    digitalWrite(io1, LOW);
+    digitalWrite(io2, LOW);
+    digitalWrite(io3, LOW);
+    digitalWrite(io4, LOW);
+
+    digitalWrite(relay1, LOW);
+    digitalWrite(relay2, LOW);
+
+    digitalWrite(led1, LOW);
+
+    delay(1000);
+
+    digitalWrite(rs485_rede, HIGH);
+    Serial2.printf("\nesp32 relay mini start\n\n");
+    Serial2.flush();
+    digitalWrite(rs485_rede, LOW);
+  }
+
+  pinMode(io1, INPUT_PULLUP);
+  pinMode(io2, INPUT_PULLUP);
+  pinMode(io3, INPUT_PULLUP);
+  pinMode(io4, INPUT_PULLUP);
+
+  if (digitalRead(TRIGGER_PIN) == LOW) {
+    //reset settings - for testing
+    //wm.resetSettings();
+
+    // set configportal timeout
+    wm.setConfigPortalTimeout(timeout);
+
+    if (!wm.startConfigPortal("Config_wifi")) {
+      Serial.println("failed to connect and hit timeout");
+      delay(3000);
+      //reset and try again, or maybe put it to deep sleep
+      ESP.restart();
+      delay(5000);
+    }
+    //if you get here you have connected to the WiFi
+    Serial.println("connected...yeey :)");
+
+  }
+
+}
+
+void loop() {
+
+  digitalWrite(led1, LOW);
+  if (digitalRead(io1) == LOW)
+    digitalWrite(led1, HIGH);
+  if (digitalRead(io2) == LOW)
+    digitalWrite(led1, HIGH);
+  if (digitalRead(io3) == LOW)
+    digitalWrite(led1, HIGH);
+  if (digitalRead(io4) == LOW)
+    digitalWrite(led1, HIGH);
+
+  if (rn8209c_read_voltage(&Serial1, &rn8209_value1.voltage) == 0)
+  {
+    uint8_t ret = rn8209c_read_emu_status(&Serial1);
+    if (ret)
+    {
+      uint32_t temp_current1 = 0;
+      uint32_t temp_current2 = 0;
+      uint32_t temp_power1 = 0;
+      uint32_t temp_power2 = 0;
+
+      rn8209c_read_current(&Serial1, phase_A, &temp_current1);
+      rn8209c_read_current(&Serial1, phase_B, &temp_current2);
+      rn8209c_read_power(&Serial1, phase_A, &temp_power1);
+      rn8209c_read_power(&Serial1, phase_B, &temp_power2);
+      int32_t offset = 3100 + 2750;
+      offset /= -2;
+      if (ret == 1)
+      {
+        rn8209_value1.current = temp_current1 + offset;
+        rn8209_value1.current2 = temp_current2 + offset;
+
+      }
+      else
+      {
+        rn8209_value1.current = (int32_t)temp_current1 * (-1) + offset;
+        rn8209_value1.current2 = (int32_t)temp_current2 * (-1) + offset;
+
+      }
+      rn8209_value1.current /= 2130;
+      rn8209_value1.current2 /= 2130;
+
+      printf("v:%d, i1:%d, i2:%d, r1:%d, r2:%d\n", rn8209_value1.voltage, rn8209_value1.current, rn8209_value1.current2, temp_current1, temp_current2);
+    }
+  }
+  delay(1000);
+}
